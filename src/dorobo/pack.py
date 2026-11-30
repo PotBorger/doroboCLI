@@ -31,9 +31,10 @@ def cached(manga_title: str, ch: Chapter) -> bool:
     return chapter_path(manga_title, ch).exists()
 
 
-async def save_cover(client: Client, manga: Manga) -> Path | None:
-    """Volume 1 cover (else the main cover) as an e-ink-ready `.cover.jpg` in the series cache folder."""
-    dest = CACHE / safe_name(manga.title) / COVER
+async def save_cover(client: Client, manga: Manga, folder: str | None = None) -> Path | None:
+    """Volume 1 cover (else the main cover) as an e-ink-ready `.cover.jpg` in the series cache folder.
+    `folder`: the series' per-language folder name (see api.folder_name); defaults to the plain title."""
+    dest = CACHE / safe_name(folder or manga.title) / COVER
     if dest.exists():
         return dest
     url = await client.first_volume_cover(manga.id) or manga.cover.replace(".256.jpg", ".512.jpg")

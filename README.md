@@ -74,7 +74,7 @@ If no Kindle is saved yet, a **Connect your Kindle** screen comes next. It lists
 
 ![Welcome screen](docs/img/welcome.svg)
 
-The search screen opens on **Popular** manga, so you can browse right away. Use the sort menu next to the search box to switch to **Latest updates**, **Newest** or **Top rated**. To search instead, type a title and press **enter**. The sort applies to searches too, and **Best match** ranks by how well titles match. Leave the box empty and press **enter** to go back to browsing. Only series with English chapters are listed.
+The search screen opens on **Popular** manga, so you can browse right away. Use the sort menu next to the search box to switch to **Latest updates**, **Newest** or **Top rated**. To search instead, type a title and press **enter**. The sort applies to searches too, and **Best match** ranks by how well titles match. Leave the box empty and press **enter** to go back to browsing. Only series with chapters in your languages are listed (see [Languages](#languages)).
 
 As you move through the list, the cover panel on the right shows that series' cover, tags and description. Press **enter** to see its chapters.
 
@@ -89,6 +89,7 @@ As you move through the list, the cover panel on the right shows that series' co
 | `r` | Tick a range, e.g. `1-10, 12, 20.5` |
 | `d` | Download the ticked chapters to the local cache |
 | `s` | Send the ticked chapters to the Kindle (downloads first if needed) |
+| `l` | Pick the chapter language for this series (`p` in the picker also makes it your default) |
 | `k` | Set or change the Kindle's IP address, and re-check it |
 | `q` | Show the job queue; `x` removes a waiting job |
 | `esc` | Go back |
@@ -106,11 +107,27 @@ When a job finishes, a **Transfer complete** notification says what was sent, ho
 
 **Queueing several series.** One job runs at a time. If you press `d` or `s` on another series (or the same one) while a job is running, the new job joins a queue and starts automatically when the current one finishes. The top bar adds `· +2 queued`, the Activity panel lists what's up next, and `q` opens the queue, where `x` removes a job that hasn't started yet. If the Kindle goes to sleep or drops off Wi-Fi during a send, the job **pauses** instead of being dropped. The top bar shows `⏸ <series> · waiting for Kindle`, and chapters that already arrived stay on the Kindle. dorobo continues by itself as soon as the Kindle is reachable again. You can also press `s` on any screen (with nothing ticked) or `r` in the queue screen to retry right away. Only what's missing gets sent. Problems that waiting can't fix, like a rejected SSH key, stop that job with an explanation, and the queue moves on. The queue lasts while dorobo is open. While anything is running or queued, `ctrl+q` asks you to press it twice so you can't stop a long transfer by accident.
 
+## Languages
+
+dorobo uses English by default. Some series have no English chapters on MangaDex, often because they're officially licensed in English, but they do have other languages. One-Punch Man, for example, has Vietnamese, Turkish, Spanish and more.
+
+- **Pick a language for a series:** in its chapter list, press `l`. dorobo counts the chapters in every language that series has (MangaDex's own language list can be out of date) and lists them, largest first. **enter** switches this series to that language, and **p** also makes it your default.
+- **Your default languages** are an ordered list in `~/.config/dorobo/config.toml`. Each series opens in the first language on the list that it actually has. Browse and search show series that have chapters in **any** of them.
+
+  ```toml
+  languages = ["vi", "en"]
+  ```
+
+  Codes are MangaDex's: `en`, `vi`, `es`, `es-la`, `pt-br`, `fr`, `id`, `tr`, `ru`, …
+- **Each language gets its own folder**, so an English and a Vietnamese `Ch 001.cbz` never overwrite each other. English keeps the plain series name, and other languages add the code: `manga/One-Punch Man (vi)/Ch 114.cbz`. The cache uses the same names, and so do the queue and progress labels.
+
+If a series has nothing in your languages, its chapter list says so and points you to `l`.
+
 ## Where files go
 
 | What | Where |
 |---|---|
-| Downloaded chapters | `~/.cache/dorobo/<Title>/Ch 001.cbz` |
+| Downloaded chapters | `~/.cache/dorobo/<Title>/Ch 001.cbz` (non-English: `<Title> (vi)/…`) |
 | Settings (Kindle IP) | `~/.config/dorobo/config.toml` |
 | On the Kindle | `/mnt/us/documents/manga/<Title>/Ch 001.cbz` |
 
@@ -122,7 +139,7 @@ kindle_host = "192.168.1.40"
 
 ## How it works
 
-- **Source.** dorobo uses the public [MangaDex API v5](https://api.mangadex.org/docs/) without an account. Searches show `safe` and `suggestive` titles, and chapters are in English.
+- **Source.** dorobo uses the public [MangaDex API v5](https://api.mangadex.org/docs/) without an account. Searches show `safe` and `suggestive` titles. Chapters come in your preferred languages (English by default). Chapter lists are always requested per language, because MangaDex can return an empty list when you ask for every language at once.
 - **Choosing a version.** When several scanlation groups have posted the same chapter number, dorobo uses the first group whose pages are actually hosted on MangaDex. Link-only copies are used only when nothing else exists, and they show as `external`.
 - **Rate limits.** API calls are spaced at least 0.25 s apart, and page-server lookups at least 1.6 s apart, which keeps under MangaDex's ~5 requests/s and ~40/min limits. `429` and `5xx` responses are retried with backoff, honoring the server's retry header.
 - **Conversion.** Each page is converted to grayscale, shrunk to fit 1072×1448 (never enlarged), and saved as JPEG quality 80. Pages are zipped in order as `001.jpg`, `002.jpg`, and so on. A chapter is written as `.part` and renamed only when complete.
@@ -171,7 +188,7 @@ Double-page spreads are shrunk to fit the screen width. Rotate the Kindle in KOR
 
 ## Limitations
 
-- English only, and the target screen size is fixed to the Paperwhite (1072×1448).
+- The target screen size is fixed to the Paperwhite (1072×1448).
 - Only one oneshot per series is kept when several exist.
 - There's no non-interactive mode yet (e.g. `dorobo get <id> --chapters 1-10`).
 

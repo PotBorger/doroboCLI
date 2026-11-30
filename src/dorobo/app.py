@@ -20,7 +20,7 @@ from textual.widgets import (Button, DataTable, Footer, Input, Label, Markdown, 
 from textual.widgets.option_list import Option
 
 from . import kindle, pack
-from .api import Chapter, Client, Manga
+from .api import Chapter, Client, Manga, folder_name, lang_name
 
 HOST_PROMPT = ("Kindle IP address, or a Host alias from ~/.ssh/config\n"
                "[dim](find the IP in KOReader › Settings › Network › Network info)[/]")
@@ -315,7 +315,7 @@ class SearchScreen(Screen):
         t.loading = True
         # no `finally`: when this worker is cancelled because the screen closed, touching `t` raises NoScreen
         try:
-            found = await self.app.client.search(q, sort)
+            found = await self.app.client.search(q, sort, kindle.load_languages())
         except Exception as e:
             t.loading = False
             self.app.notify(f"Search failed: {e}", severity="error")
@@ -331,7 +331,8 @@ class SearchScreen(Screen):
             hint.update(f"{len(found)} result(s) for [b]{escape(q)}[/] · {label} — [b]enter[/] opens, "
                         "[b]esc[/] back to search" if found else f"Nothing found for [b]{escape(q)}[/].")
         else:
-            hint.update(f"[b]{label}[/] on MangaDex — type a title to search, or change the sort. "
+            langs = " / ".join(lang_name(x) for x in kindle.load_languages())
+            hint.update(f"[b]{label}[/] on MangaDex in {langs} — type a title to search, or change the sort. "
                         "[b]enter[/] opens a series.")
         t.border_title = f"RESULTS · {label.upper()}"
         if found and focus:
@@ -352,6 +353,10 @@ class SearchScreen(Screen):
         info.append(m.title, style="bold")
         info.append(f"\n{m.year or '—'} · ", style="dim")
         info.append(m.status or "unknown", style=STATUS_STYLE.get(m.status, ""))
+        if m.langs:
+            pref = [x for x in kindle.load_languages() if x in m.langs]
+            rest = len(m.langs) - len(pref)
+            info.append("\n" + " · ".join(lang_name(x) for x in pref) + (f" +{rest} more" if rest else ""), style="dim")
         if m.tags:
             info.append("\n\n" + " · ".join(m.tags[:8]), style=f"italic {INK.primary}")
         if m.description:
@@ -378,6 +383,7 @@ class ChaptersScreen(Screen):
         Binding("r", "range", "Range"),
         Binding("d", "download", "Download"),
         Binding("s", "send", "Send to Kindle"),
+        Binding("l", "language", "Language"),
         Binding("escape", "app.pop_screen", "Back"),
     ]
 
@@ -388,6 +394,8 @@ class ChaptersScreen(Screen):
         self.selected: set[str] = set()
         self.on_kindle: set[str] = set()
         self._last_count: tuple[int, str] | None = None
+        self.lang = kindle.load_languages()[0]  # settled by load(): the first preferred language that has chapters
+        self.folder = folder_name(manga.title, self.lang)
 
     def compose(self) -> ComposeResult:
         yield TopBar(self.manga.title)
@@ -415,7 +423,7 @@ class ChaptersScreen(Screen):
         if c.external:
             return Text("external", style="dim italic")
         s = Text()
-        if pack.cached(self.manga.title, c):
+        if pack.cached(self.folder, c):
             s.append("● cached ", style="cyan")
         if c.filename in self.on_kindle:
             s.append("▲ kindle", style="bold green")
@@ -435,17 +443,32 @@ class ChaptersScreen(Screen):
 
     # --- loading -----------------------------------------------------------
     @work(exclusive=True, group="load")
-    async def load(self):
+    async def load(self, lang: str | None = None):
+        """Load chapters in `lang`, or in the first preferred language that has any."""
         t = self.query_one(DataTable)
         t.loading = True
+        tries = [lang] if lang else kindle.load_languages()
+        chapters, used = [], tries[0]
         # no `finally`: when this worker is cancelled because the screen closed, touching `t` raises NoScreen
         try:
-            self.order = await self.app.client.chapters(self.manga.id)
+            for code in tries:
+                if chapters := await self.app.client.chapters(self.manga.id, code):
+                    used = code
+                    break
         except Exception as e:
             t.loading = False
             self.app.notify(f"Couldn't load chapters: {e}", severity="error")
             return
         t.loading = False
+        self.lang, self.folder = used, folder_name(self.manga.title, used)
+        self.order, self.selected, self.on_kindle, self._last_count = chapters, set(), set(), None
+        t.border_title = f"CHAPTERS · {self.manga.title} · {lang_name(used)}"
+        t.clear()
+        if not chapters:
+            names = " or ".join(lang_name(x) for x in tries)
+            self.app.activity.info(f"[$warning]No {names} chapters for this series on MangaDex.[/] "
+                                   "Press [b]l[/] to see which languages it has.")
+            return
         for c in self.order:
             dim = "dim" if c.external else ""
             t.add_row(self._sel(c), Text(c.label, style=dim or "bold"), Text(c.title, style=dim),
@@ -453,7 +476,8 @@ class ChaptersScreen(Screen):
                       self._status(c), key=c.id)
         readable = sum(not c.external for c in self.order)
         self.app.activity.info(
-            f"{len(self.order)} chapters, {readable} readable here. Select with [b]space[/], [b]a[/] or [b]r[/].")
+            f"{len(self.order)} {lang_name(self.lang)} chapters, {readable} readable here. Select with [b]space[/], "
+            "[b]a[/] or [b]r[/] · [b]l[/] changes language.")
         t.focus()
         if host := kindle.load_host():
             self.refresh_kindle(host)
@@ -468,7 +492,7 @@ class ChaptersScreen(Screen):
     async def refresh_kindle(self, host: str):
         try:
             await kindle.check(host)
-            self.on_kindle = await kindle.listing(host, self.manga.title)
+            self.on_kindle = await kindle.listing(host, self.folder)
         except kindle.KindleError as e:
             self.say(f"Skipping the on-device check. {e}")  # e carries ssh's reason, e.g. "No route to host"
             return
@@ -516,21 +540,27 @@ class ChaptersScreen(Screen):
     def _picked(self) -> list[Chapter]:
         picked = [c for c in self.order if c.id in self.selected]
         if not picked and self.app.activity.paused:  # nothing ticked here: s means "continue the paused send"
-            self.notify(f"Retrying the paused send ({self.app.activity.queue[0].manga.title}) now…")
+            self.notify(f"Retrying the paused send ({self.app.activity.queue[0].name}) now…")
             self.app.resume()
         elif not picked:
             self.notify("Select chapters first: space, a (all) or r (range).", severity="warning")
         return picked
 
+    def action_language(self):
+        def chosen(code: str | None):
+            if code and code != self.lang:
+                self.load(code)
+        self.app.push_screen(LanguageScreen(self.manga, self.lang), chosen)
+
     def action_download(self):
         if picked := self._picked():
-            self.app.start_job(self.manga, picked, None)
+            self.app.start_job(self.manga, self.lang, picked, None)
 
     def action_send(self):
         if not (picked := self._picked()):
             return
         if host := kindle.load_host():
-            self.app.start_job(self.manga, picked, host)
+            self.app.start_job(self.manga, self.lang, picked, host)
             return
 
         def got(h: str | None):
@@ -545,12 +575,18 @@ class ChaptersScreen(Screen):
 class Job:
     """One download or send for one series. Runs now, or waits in Activity.queue."""
     manga: Manga
+    lang: str
     chapters: list[Chapter]
     host: str | None  # None = download only
 
     @property
+    def name(self) -> str:
+        """Series name as used for its cache and Kindle folder, e.g. 'One-Punch Man (vi)'."""
+        return folder_name(self.manga.title, self.lang)
+
+    @property
     def label(self) -> str:
-        return f"{self.manga.title} · {len(self.chapters)} ch · {'send' if self.host else 'download'}"
+        return f"{self.name} · {len(self.chapters)} ch · {'send' if self.host else 'download'}"
 
 
 class Activity:
@@ -590,7 +626,7 @@ class Activity:
             return ""
         more = f" · +{len(self.queue) - 3} more" if len(self.queue) > 3 else ""
         return "[dim]Up next:[/] " + " · ".join(
-            f"{escape(j.manga.title)} [dim]({len(j.chapters)} ch, {'send' if j.host else 'download'})[/]"
+            f"{escape(j.name)} [dim]({len(j.chapters)} ch, {'send' if j.host else 'download'})[/]"
             for j in self.queue[:3]) + more
 
     def queue_changed(self):
@@ -676,9 +712,59 @@ class QueueScreen(ModalScreen):
         act.say(f"✗ removed from queue: {job.label}")
         if act.paused:  # the paused job is queue[0]; whatever is first now waits instead, or nothing does
             act.paused = bool(act.queue)
-            act._short = f"⏸ {act.queue[0].manga.title} · waiting for Kindle" if act.queue else ""
+            act._short = f"⏸ {act.queue[0].name} · waiting for Kindle" if act.queue else ""
         act.queue_changed()
         self.refresh_list()
+
+
+class LanguageScreen(ModalScreen[str | None]):
+    """l: pick a chapter language for one series. Counts chapters per language (MangaDex's own list can be stale)."""
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel"), Binding("p", "prefer", "Use + make default")]
+
+    def __init__(self, manga: Manga, current: str):
+        super().__init__()
+        self.manga, self.current = manga, current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label(f"[b $primary]Language[/] · {escape(self.manga.title)}")
+            yield Static("Counting chapters per language…", id="lang-status")
+            yield OptionList(id="lang-list")
+            yield Static("[dim]enter: use for this series · p: use and make it your default · esc: cancel[/]")
+
+    def on_mount(self):
+        self.count()
+
+    @work(exclusive=True)
+    async def count(self):
+        codes = list(dict.fromkeys([self.current, *kindle.load_languages(), *self.manga.langs]))
+        status, counts = self.query_one("#lang-status", Static), {}
+        for i, code in enumerate(codes, 1):  # one request each; the client's throttle spaces them out
+            status.update(f"Counting chapters per language… {i}/{len(codes)}")
+            try:
+                counts[code] = await self.app.client.chapter_count(self.manga.id, code)
+            except Exception:
+                counts[code] = 0
+        found = sorted(((c, n) for c, n in counts.items() if n), key=lambda cn: -cn[1])
+        ol = self.query_one(OptionList)
+        ol.add_options([Option(f"{lang_name(c)} [dim]({c})[/] — {n} chapters" + ("  [b]✓ current[/]" if c == self.current else ""),
+                               id=c) for c, n in found])
+        status.update(f"{len(found)} language(s) with chapters on MangaDex." if found
+                      else "[$warning]MangaDex has no chapters for this series in any language.[/]")
+        ol.focus()
+
+    @on(OptionList.OptionSelected, "#lang-list")
+    def _picked(self, e: OptionList.OptionSelected):
+        self.dismiss(e.option.id)
+
+    def action_prefer(self):
+        ol = self.query_one(OptionList)
+        if ol.highlighted is None or not ol.option_count:
+            return
+        code = ol.get_option_at_index(ol.highlighted).id
+        kindle.save_languages([code] + [x for x in kindle.load_languages() if x != code])
+        self.app.notify(f"{lang_name(code)} is now your default language.")
+        self.dismiss(code)
 
 
 class Dorobo(App):
@@ -734,7 +820,8 @@ class Dorobo(App):
     #bar PercentageStatus { color: $primary; text-style: bold; }
     #bar { width: 100%; }
     #log { height: 1fr; border: none; overflow-x: hidden; }
-    Prompt, QueueScreen { align: center middle; }
+    Prompt, QueueScreen, LanguageScreen { align: center middle; }
+    #lang-list { height: auto; max-height: 16; margin: 1 0; }
     #dialog { width: 64; height: auto; border: thick $accent; background: $surface; padding: 1 2; }
     #dialog Input { margin-top: 1; }
     #queue-list { height: auto; max-height: 12; margin: 1 0; }
@@ -754,8 +841,8 @@ class Dorobo(App):
         self.push_screen(WelcomeScreen())
 
     # --- jobs: owned by the app, so leaving a screen doesn't stop them -------
-    def start_job(self, manga: Manga, picked: list[Chapter], host: str | None):
-        job, act = Job(manga, list(picked), host), self.activity
+    def start_job(self, manga: Manga, lang: str, picked: list[Chapter], host: str | None):
+        job, act = Job(manga, lang, list(picked), host), self.activity
         if act.busy or act.paused:  # one transfer at a time: MangaDex rate limits and the Kindle's Wi-Fi prefer it
             act.queue.append(job)
             act.say(f"⋯ queued {job.label}")
@@ -769,10 +856,10 @@ class Dorobo(App):
         act.busy = True  # set now, not in the worker, so a fast double-press can't start two
         self.run_job(job)
 
-    def _chapter_changed(self, manga_id: str, c: Chapter | None, on_kindle: str | None = None):
-        """Update any open chapter screen for this series. There may be none: the user left."""
+    def _chapter_changed(self, folder: str, c: Chapter | None, on_kindle: str | None = None):
+        """Update any open chapter screen for this series + language. There may be none: the user left."""
         for s in self.screen_stack:
-            if isinstance(s, ChaptersScreen) and s.manga.id == manga_id and s.order:
+            if isinstance(s, ChaptersScreen) and s.folder == folder and s.order:
                 if on_kindle:
                     s.on_kindle.add(on_kindle)
                 if c:
@@ -785,17 +872,17 @@ class Dorobo(App):
         act.say(f"▶ {job.label}")
         paused = False
         try:
-            paused = await self._job(act, job.manga, job.manga.title, job.chapters, job.host)
+            paused = await self._job(act, job.manga, job.name, job.chapters, job.host)
         except Exception as e:  # one broken job must not stall the rest of the queue
             act.say(f"✗ {job.label} stopped: {e}")
-            self.notify(f"{job.manga.title}: {e}", severity="error")
+            self.notify(f"{job.name}: {e}", severity="error")
         finally:
             self.sending = False
             act.current = None
             if paused:  # keep it first in line; the Kindle coming back online resumes it (see watch_kindle_state)
                 act.queue.insert(0, job)
                 act.paused, act.busy = True, False
-                act._short = f"⏸ {job.manga.title} · waiting for Kindle"
+                act._short = f"⏸ {job.name} · waiting for Kindle"
             elif act.queue:
                 self.run_job(act.queue.pop(0))  # busy stays True: the next job starts right away
             else:
@@ -852,7 +939,7 @@ class Dorobo(App):
             except Exception as e:
                 failed.add(c.id)
                 act.say(f"✗ {title} {c.label}: {e}")
-            self._chapter_changed(manga.id, c)
+            self._chapter_changed(title, c)
         if failed:
             self.notify(f"{len(failed)} chapter(s) failed to download — see Activity.", severity="error")
         if not host:
@@ -872,13 +959,13 @@ class Dorobo(App):
             self.kindle_state = "online"
             on_kindle = await kindle.listing(host, title)
             for name in on_kindle:
-                self._chapter_changed(manga.id, None, name)
+                self._chapter_changed(title, None, name)
             queue = [(c, pack.chapter_path(title, c)) for c in picked
                      if c.id not in failed and c.filename not in on_kindle]
             n_ch = len(queue)
             if pack.COVER not in on_kindle:  # folder cover: sent once per series, even for older folders
                 try:
-                    if cover := await pack.save_cover(self.client, manga):
+                    if cover := await pack.save_cover(self.client, manga, title):
                         queue.insert(0, (None, cover))  # tiny, and the folder shows its cover right away
                 except Exception as e:
                     act.say(f"No folder cover this time: {e}")
@@ -900,7 +987,7 @@ class Dorobo(App):
                 await kindle.send(host, title, [f], lambda s, t: self.call_from_thread(progress, s, t))
                 done += f.stat().st_size
                 act.say(f"▲ {title} {label} on Kindle")
-                self._chapter_changed(manga.id, c, f.name)
+                self._chapter_changed(title, c, f.name)
                 if c:
                     sent.append(c.label)
             already = len(picked) - n_ch - len(failed)

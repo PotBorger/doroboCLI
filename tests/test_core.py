@@ -7,7 +7,8 @@ import pytest
 from PIL import Image
 
 from dorobo import kindle, pack
-from dorobo.api import Chapter, Manga, dedupe, first_paragraph, pick_first_cover, pick_title, safe_name
+from dorobo.api import (Chapter, Manga, dedupe, first_paragraph, folder_name, lang_name, pick_first_cover, pick_title,
+                        safe_name)
 from dorobo.app import in_ranges
 
 
@@ -177,6 +178,25 @@ def test_retryable_only_when_waiting_helps(monkeypatch):
     assert err("ssh: connect to host x port 2222: Operation timed out\\n").retryable
     assert not err("root@x: Permission denied (publickey).\\n").retryable  # waiting won't fix a key
     assert not err("Host key verification failed.\\n").retryable
+
+
+def test_language_folders_and_names():
+    assert folder_name("One-Punch Man", "en") == "One-Punch Man"  # existing English folders keep their name
+    assert folder_name("One-Punch Man", "vi") == "One-Punch Man (vi)"
+    assert safe_name(folder_name("Re:Zero", "pt-br")) == "ReZero (pt-br)"
+    assert lang_name("vi") == "Vietnamese" and lang_name("xx") == "xx"
+
+
+def test_language_config_keeps_other_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(kindle, "CONFIG", tmp_path / "config.toml")
+    assert kindle.load_languages() == ["en"]  # default
+    kindle.save_host("kindle")
+    kindle.save_languages(["vi", "en"])
+    assert kindle.load_languages() == ["vi", "en"] and kindle.load_host() == "kindle"  # neither overwrote the other
+    kindle.CONFIG.write_text('languages = "vi"\n')  # hand-edited wrong type: fall back, don't crash
+    assert kindle.load_languages() == ["en"]
+    kindle.CONFIG.write_text("not = [valid toml")
+    assert kindle.load_languages() == ["en"] and kindle.load_host() is None
 
 
 def test_part_file_not_cached(tmp_path, monkeypatch):

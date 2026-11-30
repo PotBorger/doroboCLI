@@ -54,16 +54,37 @@ async def probe(host: str, timeout: float = 2.0) -> bool:
         writer.close()
 
 
-def load_host() -> str | None:
+def load_config() -> dict:
     try:
-        return tomllib.loads(CONFIG.read_text()).get("kindle_host")
-    except FileNotFoundError:
-        return None
+        return tomllib.loads(CONFIG.read_text())
+    except (FileNotFoundError, tomllib.TOMLDecodeError):
+        return {}
+
+
+def save_config(**changes):
+    """Merge `changes` into the config file. Values are strings or lists of strings (JSON == TOML for those)."""
+    cfg = {**load_config(), **changes}
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text("".join(f"{k} = {json.dumps(v, ensure_ascii=False)}\n" for k, v in cfg.items()))
+
+
+def load_host() -> str | None:
+    return load_config().get("kindle_host")
 
 
 def save_host(host: str):
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(f"kindle_host = {json.dumps(host)}\n")
+    save_config(kindle_host=host)
+
+
+def load_languages() -> list[str]:
+    """Preferred chapter languages, most preferred first. MangaDex codes like "en", "vi", "pt-br"."""
+    langs = load_config().get("languages")
+    langs = [x for x in langs if isinstance(x, str) and x] if isinstance(langs, list) else []
+    return langs or ["en"]
+
+
+def save_languages(langs: list[str]):
+    save_config(languages=langs)
 
 
 def remote_dir(manga_title: str) -> str:

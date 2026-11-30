@@ -16,6 +16,27 @@ def safe_name(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", s).strip(" .") or "untitled"
 
 
+LANG_NAMES = {
+    "en": "English", "vi": "Vietnamese", "es": "Spanish", "es-la": "Spanish (Latin America)", "fr": "French",
+    "pt-br": "Portuguese (Brazil)", "pt": "Portuguese", "it": "Italian", "de": "German", "ru": "Russian",
+    "uk": "Ukrainian", "pl": "Polish", "tr": "Turkish", "id": "Indonesian", "th": "Thai", "ar": "Arabic",
+    "fa": "Persian", "he": "Hebrew", "hi": "Hindi", "ja": "Japanese", "ko": "Korean", "zh": "Chinese",
+    "zh-hk": "Chinese (Traditional)", "ms": "Malay", "tl": "Filipino", "hu": "Hungarian", "cs": "Czech",
+    "ro": "Romanian", "el": "Greek", "sr": "Serbian", "nl": "Dutch", "sv": "Swedish", "ne": "Nepali",
+    "ta": "Tamil", "bn": "Bengali", "my": "Burmese", "ca": "Catalan", "bg": "Bulgarian", "lt": "Lithuanian",
+}
+
+
+def lang_name(code: str) -> str:
+    return LANG_NAMES.get(code, code)
+
+
+def folder_name(title: str, lang: str) -> str:
+    """Cache + Kindle folder for a series in a language. English keeps the plain title (existing folders stay put);
+    other languages get a suffix so an English and a Vietnamese 'Ch 001.cbz' never overwrite each other."""
+    return title if lang == "en" else f"{title} ({lang})"
+
+
 def pick_title(titles: dict, alt: list[dict]) -> str:
     if "en" in titles:
         return titles["en"]
@@ -34,6 +55,7 @@ class Manga:
     cover: str = ""  # 256px thumbnail URL
     description: str = ""
     tags: list[str] = field(default_factory=list)
+    langs: list[str] = field(default_factory=list)  # MangaDex's list; can be stale, so the picker counts chapters
 
 
 def first_paragraph(desc: dict) -> str:
@@ -137,14 +159,15 @@ class Client:
             return r
         raise AssertionError("unreachable")
 
-    async def search(self, q: str = "", sort: str = "relevance") -> list[Manga]:
-        """Search by title, or browse when `q` is empty. `sort` is a MangaDex order key (see app.SORTS)."""
+    async def search(self, q: str = "", sort: str = "relevance", langs: list[str] = ("en",)) -> list[Manga]:
+        """Search by title, or browse when `q` is empty. `sort` is a MangaDex order key (see app.SORTS).
+        `langs`: only series with chapters in ANY of these languages."""
         if sort == "relevance" and not q:
             sort = "followedCount"  # nothing to be relevant to: browse what's popular
         params = {
             "limit": 40, f"order[{sort}]": "desc",
             "contentRating[]": ["safe", "suggestive"], "includes[]": ["cover_art"],
-            "availableTranslatedLanguage[]": ["en"], "hasAvailableChapters": "true",  # only what dorobo can get
+            "availableTranslatedLanguage[]": list(langs), "hasAvailableChapters": "true",
         }
         if q:
             params["title"] = q
@@ -156,8 +179,15 @@ class Client:
                           for rel in m["relationships"] if rel["type"] == "cover_art" and "attributes" in rel), "")
             tags = [t["attributes"]["name"].get("en", "") for t in a.get("tags", [])]
             out.append(Manga(m["id"], pick_title(a["title"], a["altTitles"]), a.get("year"), a.get("status") or "",
-                             cover, first_paragraph(a.get("description") or {}), [t for t in tags if t]))
+                             cover, first_paragraph(a.get("description") or {}), [t for t in tags if t],
+                             a.get("availableTranslatedLanguages") or []))
         return out
+
+    async def chapter_count(self, manga_id: str, lang: str) -> int:
+        """Distinct chapter numbers in one language. Must be asked per language: an unfiltered feed can be empty."""
+        vols = (await self._get(f"{API}/manga/{manga_id}/aggregate", {"translatedLanguage[]": [lang]})).json()
+        vols = vols.get("volumes") or {}
+        return sum(len(v["chapters"]) for v in vols.values()) if isinstance(vols, dict) else 0
 
     async def chapters(self, manga_id: str, lang: str = "en") -> list[Chapter]:
         out, offset = [], 0
