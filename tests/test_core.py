@@ -166,6 +166,19 @@ def test_check_explains_ssh_errors(monkeypatch):
     assert "ssh-keygen -R '[192.168.1.40]:2222'" in msg
 
 
+def test_retryable_only_when_waiting_helps(monkeypatch):
+    def err(stderr):
+        monkeypatch.setattr(kindle, "SSH", ["sh", "-c", f"printf '{stderr}' >&2; exit 255", "sh"])
+        with pytest.raises(kindle.KindleError) as e:
+            asyncio.run(kindle.check("192.168.1.40"))
+        return e.value
+
+    assert err("ssh: connect to host x port 2222: No route to host\\n").retryable  # asleep: resume later
+    assert err("ssh: connect to host x port 2222: Operation timed out\\n").retryable
+    assert not err("root@x: Permission denied (publickey).\\n").retryable  # waiting won't fix a key
+    assert not err("Host key verification failed.\\n").retryable
+
+
 def test_part_file_not_cached(tmp_path, monkeypatch):
     monkeypatch.setattr(pack, "CACHE", tmp_path)
     c = ch("1")

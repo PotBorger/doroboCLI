@@ -2,6 +2,7 @@
 import asyncio
 import io
 import time
+from dataclasses import dataclass
 
 from PIL import Image as PILImage
 from rich.markup import escape
@@ -14,7 +15,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
-from textual.widgets import Button, DataTable, Footer, Input, Label, Markdown, ProgressBar, RichLog, Select, Static
+from textual.widgets import (Button, DataTable, Footer, Input, Label, Markdown, OptionList, ProgressBar, RichLog,
+                             Select, Static)
+from textual.widgets.option_list import Option
 
 from . import kindle, pack
 from .api import Chapter, Client, Manga
@@ -305,13 +308,14 @@ class SearchScreen(Screen):
             label = "Popular"  # what the API falls back to with nothing to match
         t = self.query_one(DataTable)
         t.loading = True
+        # no `finally`: when this worker is cancelled because the screen closed, touching `t` raises NoScreen
         try:
             found = await self.app.client.search(q, sort)
         except Exception as e:
-            self.notify(f"Search failed: {e}", severity="error")
-            return
-        finally:
             t.loading = False
+            self.app.notify(f"Search failed: {e}", severity="error")
+            return
+        t.loading = False
         t.clear()
         self.results = {m.id: m for m in found}
         for m in found:
@@ -429,13 +433,14 @@ class ChaptersScreen(Screen):
     async def load(self):
         t = self.query_one(DataTable)
         t.loading = True
+        # no `finally`: when this worker is cancelled because the screen closed, touching `t` raises NoScreen
         try:
             self.order = await self.app.client.chapters(self.manga.id)
         except Exception as e:
-            self.notify(f"Couldn't load chapters: {e}", severity="error")
-            return
-        finally:
             t.loading = False
+            self.app.notify(f"Couldn't load chapters: {e}", severity="error")
+            return
+        t.loading = False
         for c in self.order:
             dim = "dim" if c.external else ""
             t.add_row(self._sel(c), Text(c.label, style=dim or "bold"), Text(c.title, style=dim),
@@ -505,7 +510,10 @@ class ChaptersScreen(Screen):
     # --- jobs (run by the app, so they survive leaving this screen) ---------
     def _picked(self) -> list[Chapter]:
         picked = [c for c in self.order if c.id in self.selected]
-        if not picked:
+        if not picked and self.app.activity.paused:  # nothing ticked here: s means "continue the paused send"
+            self.notify(f"Retrying the paused send ({self.app.activity.queue[0].manga.title}) now…")
+            self.app.resume()
+        elif not picked:
             self.notify("Select chapters first: space, a (all) or r (range).", severity="warning")
         return picked
 
@@ -528,8 +536,20 @@ class ChaptersScreen(Screen):
         self.app.push_screen(Prompt(HOST_PROMPT), got)
 
 
+@dataclass
+class Job:
+    """One download or send for one series. Runs now, or waits in Activity.queue."""
+    manga: Manga
+    chapters: list[Chapter]
+    host: str | None  # None = download only
+
+    @property
+    def label(self) -> str:
+        return f"{self.manga.title} · {len(self.chapters)} ch · {'send' if self.host else 'download'}"
+
+
 class Activity:
-    """App-wide log, status line and progress. Jobs report here; ActivityPanels show it.
+    """App-wide log, status line, progress and job queue. Jobs report here; ActivityPanels show it.
 
     Lives on the app, so a transfer and its log keep going when you leave the screen that started it.
     """
@@ -541,6 +561,10 @@ class Activity:
         self.progress: tuple[float, float | None] = (1, 1)
         self.panels: set[ActivityPanel] = set()
         self.busy = False
+        self.paused = False  # a send hit an unreachable Kindle; queue[0] is that job, waiting to resume
+        self.current: Job | None = None
+        self.queue: list[Job] = []  # waiting jobs, run one after another
+        self._short = ""
 
     def say(self, msg: str):
         self.lines = (self.lines + [msg])[-500:]
@@ -552,7 +576,22 @@ class Activity:
         self.status = text
         for p in self.panels:
             p.query_one("#now", Static).update(text)
-        self.app.job_line = short
+        self._short = short
+        self.queue_changed()
+
+    def queue_text(self) -> str:
+        if not self.queue:
+            return ""
+        more = f" · +{len(self.queue) - 3} more" if len(self.queue) > 3 else ""
+        return "[dim]Up next:[/] " + " · ".join(
+            f"{escape(j.manga.title)} [dim]({len(j.chapters)} ch, {'send' if j.host else 'download'})[/]"
+            for j in self.queue[:3]) + more
+
+    def queue_changed(self):
+        n = len(self.queue) - self.paused  # a paused job sits in queue[0] but is shown as the current one
+        self.app.job_line = self._short + (f" · +{n} queued" if n and self._short else "")
+        for p in self.panels:
+            p.query_one("#queue", Static).update(self.queue_text())
 
     def info(self, text: str):
         if not self.busy:  # a screen's hint must not overwrite a running job's status
@@ -569,6 +608,7 @@ class ActivityPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="now")
+        yield Static("", id="queue")
         yield ProgressBar(id="bar", show_eta=False)
         yield RichLog(id="log", max_lines=500, wrap=True, markup=False)  # wraps long errors
 
@@ -579,6 +619,7 @@ class ActivityPanel(Vertical):
         for line in act.lines:
             log.write(line)
         self.query_one("#now", Static).update(act.status)
+        self.query_one("#queue", Static).update(act.queue_text())
         self.query_one(ProgressBar).update(total=act.progress[1], progress=act.progress[0])
         act.panels.add(self)
 
@@ -586,10 +627,58 @@ class ActivityPanel(Vertical):
         self.app.activity.panels.discard(self)
 
 
+class QueueScreen(ModalScreen):
+    """q: see what's running and waiting; x removes a waiting job; r retries a paused queue now."""
+    BINDINGS = [Binding("escape,q", "dismiss", "Close"), Binding("x,delete", "remove", "Remove job"),
+                Binding("r", "resume", "Retry now")]
+
+    def action_resume(self):
+        self.app.resume()
+        self.refresh_list()
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Label("[b $primary]Queue[/]")
+            yield Static("", id="queue-now")
+            yield OptionList(id="queue-list")
+            yield Static("[dim]x removes the highlighted job · r retries a paused queue · esc closes[/]")
+
+    def on_mount(self):
+        self.watch(self.app, "job_line", lambda _: self.refresh_list())  # jobs start and finish while open
+
+    def refresh_list(self):
+        act = self.app.activity
+        self.query_one("#queue-now", Static).update(
+            f"Running: [b]{escape(act.current.label)}[/]" if act.current else
+            "[$warning]⏸ Paused — waiting for the Kindle.[/] It resumes by itself, or press [b]r[/] (or [b]s[/]) "
+            "to retry now."
+            if act.paused else "Nothing running.")
+        ol = self.query_one(OptionList)
+        keep = ol.highlighted
+        ol.clear_options()
+        if act.queue:
+            ol.add_options([Option(f"{i}. {escape(j.label)}") for i, j in enumerate(act.queue, 1)])
+            ol.highlighted = min(keep or 0, len(act.queue) - 1)
+        else:
+            ol.add_option(Option("[dim]Nothing waiting.[/]", disabled=True))
+
+    def action_remove(self):
+        act, i = self.app.activity, self.query_one(OptionList).highlighted
+        if i is None or i >= len(act.queue):
+            return
+        job = act.queue.pop(i)
+        act.say(f"✗ removed from queue: {job.label}")
+        if act.paused:  # the paused job is queue[0]; whatever is first now waits instead, or nothing does
+            act.paused = bool(act.queue)
+            act._short = f"⏸ {act.queue[0].manga.title} · waiting for Kindle" if act.queue else ""
+        act.queue_changed()
+        self.refresh_list()
+
+
 class Dorobo(App):
     TITLE = "dorobo"
     SUB_TITLE = "MangaDex → Kindle"
-    BINDINGS = [Binding("k", "kindle", "Kindle")]
+    BINDINGS = [Binding("k", "kindle", "Kindle"), Binding("q", "queue", "Queue")]
     kindle_state = reactive("unset")  # unset | checking | online | offline
     job_line = reactive("")  # short running-job text shown in every TopBar
     PROBE_EVERY = 10  # seconds; the probe is one TCP connect + banner read, no login
@@ -639,9 +728,11 @@ class Dorobo(App):
     #bar PercentageStatus { color: $primary; text-style: bold; }
     #bar { width: 100%; }
     #log { height: 1fr; border: none; overflow-x: hidden; }
-    Prompt { align: center middle; }
+    Prompt, QueueScreen { align: center middle; }
     #dialog { width: 64; height: auto; border: thick $accent; background: $surface; padding: 1 2; }
     #dialog Input { margin-top: 1; }
+    #queue-list { height: auto; max-height: 12; margin: 1 0; }
+    #queue { height: auto; }
     """
 
     def on_mount(self):
@@ -658,12 +749,19 @@ class Dorobo(App):
 
     # --- jobs: owned by the app, so leaving a screen doesn't stop them -------
     def start_job(self, manga: Manga, picked: list[Chapter], host: str | None):
-        if self.activity.busy:
-            self.notify("A job is already running (see the top bar). Start this one when it's done.",
-                        severity="warning")
+        job, act = Job(manga, list(picked), host), self.activity
+        if act.busy or act.paused:  # one transfer at a time: MangaDex rate limits and the Kindle's Wi-Fi prefer it
+            act.queue.append(job)
+            act.say(f"⋯ queued {job.label}")
+            act.queue_changed()
+            if act.paused:  # pressing s/d is a good moment to try the Kindle again
+                self.notify(f"Queued {job.label}. Retrying the paused send first…")
+                self.resume()
+                return
+            self.notify(f"Queued {job.label}. {len(act.queue)} waiting — press q to see the queue.")
             return
-        self.activity.busy = True  # set now, not in the worker, so a fast double-press can't start two
-        self.run_job(manga, picked, host)
+        act.busy = True  # set now, not in the worker, so a fast double-press can't start two
+        self.run_job(job)
 
     def _chapter_changed(self, manga_id: str, c: Chapter | None, on_kindle: str | None = None):
         """Update any open chapter screen for this series. There may be none: the user left."""
@@ -675,16 +773,48 @@ class Dorobo(App):
                     s.redraw(c)
 
     @work(group="jobs")
-    async def run_job(self, manga: Manga, picked: list[Chapter], host: str | None):
-        act, title = self.activity, manga.title
+    async def run_job(self, job: Job):
+        act = self.activity
+        act.current = job
+        act.say(f"▶ {job.label}")
+        paused = False
         try:
-            await self._job(act, manga, title, picked, host)
+            paused = await self._job(act, job.manga, job.manga.title, job.chapters, job.host)
+        except Exception as e:  # one broken job must not stall the rest of the queue
+            act.say(f"✗ {job.label} stopped: {e}")
+            self.notify(f"{job.manga.title}: {e}", severity="error")
         finally:
-            act.busy = False
             self.sending = False
-            self.job_line = ""
+            act.current = None
+            if paused:  # keep it first in line; the Kindle coming back online resumes it (see watch_kindle_state)
+                act.queue.insert(0, job)
+                act.paused, act.busy = True, False
+                act._short = f"⏸ {job.manga.title} · waiting for Kindle"
+            elif act.queue:
+                self.run_job(act.queue.pop(0))  # busy stays True: the next job starts right away
+            else:
+                act.busy = False
+                act._short = ""
+            act.queue_changed()
 
-    async def _job(self, act: Activity, manga: Manga, title: str, picked: list[Chapter], host: str | None):
+    def resume(self):
+        """Restart a paused queue. Re-running a job is safe: chapters already cached or on the Kindle are skipped."""
+        act = self.activity
+        if not act.paused or act.busy or not act.queue:
+            return
+        act.paused, act.busy = False, True
+        act.say("▶ Kindle is reachable — resuming")
+        self.run_job(act.queue.pop(0))
+
+    def watch_kindle_state(self, state: str):
+        if state == "online" and hasattr(self, "activity"):  # the watcher can fire before on_mount
+            self.resume()
+
+    def action_queue(self):
+        self.push_screen(QueueScreen())
+
+    async def _job(self, act: Activity, manga: Manga, title: str, picked: list[Chapter], host: str | None) -> bool:
+        """Run one job. Returns True if it paused (Kindle unreachable) and should be retried later."""
         todo = [c for c in picked if not pack.cached(title, c)]
         pages_total, pages_done = sum(c.pages for c in todo) or 1, 0
         act.set_progress(0 if todo else 1, pages_total)
@@ -710,7 +840,7 @@ class Dorobo(App):
         if not host:
             act.set_status(f"Done. {len(todo) - len(failed)} downloaded, {len(picked) - len(todo)} were cached.")
             act.set_progress(1, 1)
-            return
+            return False
 
         act.set_status(f"Connecting to Kindle at [b]{escape(host)}[/]…", "⇡ connecting…")
         act.set_progress(0, None)
@@ -756,20 +886,25 @@ class Dorobo(App):
                            f"{len(picked) - n_ch - len(failed)} already on Kindle.")
         except kindle.KindleError as e:
             self.kindle_state = "offline"
-            if sent:
-                act.set_status(f"[$error]Connection lost.[/] {len(sent)} chapter(s) arrived and are kept — "
-                               "press [b]s[/] when the Kindle is awake to send the rest.")
-            else:
-                act.set_status("[$error]Kindle unreachable.[/] Downloads are cached — "
-                               "press [b]s[/] again when it's awake.")
+            if e.retryable:  # asleep / Wi-Fi dropped: keep the job and pick it up again when the Kindle is back
+                kept = f"{len(sent)} chapter(s) arrived and are kept. " if sent else "Downloads are cached. "
+                act.set_status(f"[$warning]⏸ Paused — Kindle unreachable.[/] {kept}dorobo continues by itself "
+                               "when the Kindle is reachable again, or press [b]s[/] to retry now.")
+                act.say(f"⏸ {title}: paused — {str(e).splitlines()[0]}")
+                self.notify(f"Kindle unreachable — {title} is paused and continues when it's back.",
+                            severity="warning", timeout=8)
+                return True
+            act.set_status(f"[$error]Couldn't send {escape(title)}.[/] The message explains how to fix it.")
+            act.say(str(e))
             self.notify(str(e), severity="error", timeout=12)
         finally:
             act.set_progress(1, 1)
+        return False
 
     async def action_quit(self):
-        if self.activity.busy and not self._quit_armed:  # don't kill a long transfer by accident
+        if (self.activity.busy or self.activity.queue) and not self._quit_armed:  # don't lose work by accident
             self._quit_armed = True
-            self.notify("A transfer is still running. Press ctrl+q again to quit and stop it.",
+            self.notify("A transfer is running or waiting. Press ctrl+q again to quit and drop it.",
                         severity="warning", timeout=4)
             self.set_timer(4, lambda: setattr(self, "_quit_armed", False))
             return

@@ -90,6 +90,7 @@ As you move through the list, the cover panel on the right shows that series' co
 | `d` | Download the ticked chapters to the local cache |
 | `s` | Send the ticked chapters to the Kindle (downloads first if needed) |
 | `k` | Set or change the Kindle's IP address, and re-check it |
+| `q` | Show the job queue; `x` removes a waiting job |
 | `esc` | Go back |
 | `ctrl+q` | Quit |
 
@@ -99,7 +100,9 @@ In the chapter list:
 - `▲ kindle` means it's already on the Kindle.
 - `[-]` with `external` means the chapter is only on the publisher's site (for example MangaPlus or Viz). These can't be downloaded and are skipped.
 
-Downloads and sends keep running when you leave the chapter list. While a job runs, the top bar shows it on every screen. For example, `⇡ Ch 17 · file 14 of 94 · 8% of 1.1 GB` means Ch 17 is being sent, it's the 14th of 94 files in this send, and 8% of the data has gone. The file count can differ from chapter numbers: the folder cover goes first, and chapters already on the Kindle are skipped. The Activity log is kept for the whole session and comes back when you open any series. One job runs at a time, and while one is running, `ctrl+q` asks you to press it twice so you can't stop a long transfer by accident.
+Downloads and sends keep running when you leave the chapter list. While a job runs, the top bar shows it on every screen. For example, `⇡ Ch 17 · file 14 of 94 · 8% of 1.1 GB` means Ch 17 is being sent, it's the 14th of 94 files in this send, and 8% of the data has gone. The file count can differ from chapter numbers: the folder cover goes first, and chapters already on the Kindle are skipped. The Activity log is kept for the whole session and comes back when you open any series.
+
+**Queueing several series.** One job runs at a time. If you press `d` or `s` on another series (or the same one) while a job is running, the new job joins a queue and starts automatically when the current one finishes. The top bar adds `· +2 queued`, the Activity panel lists what's up next, and `q` opens the queue, where `x` removes a job that hasn't started yet. If the Kindle goes to sleep or drops off Wi-Fi during a send, the job **pauses** instead of being dropped. The top bar shows `⏸ <series> · waiting for Kindle`, and chapters that already arrived stay on the Kindle. dorobo continues by itself as soon as the Kindle is reachable again. You can also press `s` on any screen (with nothing ticked) or `r` in the queue screen to retry right away. Only what's missing gets sent. Problems that waiting can't fix, like a rejected SSH key, stop that job with an explanation, and the queue moves on. The queue lasts while dorobo is open. While anything is running or queued, `ctrl+q` asks you to press it twice so you can't stop a long transfer by accident.
 
 ## Where files go
 

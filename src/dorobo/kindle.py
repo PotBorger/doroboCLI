@@ -19,7 +19,13 @@ SSH = ["ssh", "-p", str(PORT), "-o", "ConnectTimeout=5", "-o", "BatchMode=yes",
 
 
 class KindleError(Exception):
-    pass
+    def __init__(self, msg: str, retryable: bool = True):
+        super().__init__(msg)
+        self.retryable = retryable  # False when waiting won't help (key rejected, fingerprint changed)
+
+
+def _needs_user(err: str) -> bool:
+    return any(s in err for s in ("Permission denied", "Host key verification failed", "IDENTIFICATION HAS CHANGED"))
 
 
 def resolve(host: str) -> tuple[str, int]:
@@ -93,7 +99,7 @@ def explain(host: str, err: str) -> str:
 async def check(host: str):
     code, _, err = await _ssh(host, "true")
     if code:
-        raise KindleError(explain(host, err))
+        raise KindleError(explain(host, err), retryable=not _needs_user(err))
 
 
 async def listing(host: str, manga_title: str) -> set[str]:
@@ -143,7 +149,7 @@ def _send(host: str, manga_title: str, files: list[Path], on_bytes: Callable[[in
         ssh.stdin.close()
     err = ssh.stderr.read().decode(errors="replace").strip()
     if ssh.wait():
-        raise KindleError(f"Transfer failed: {err or 'connection closed'}")
+        raise KindleError(f"Transfer failed: {err or 'connection closed'}", retryable=not _needs_user(err))
     on_bytes(total, total)
 
 
