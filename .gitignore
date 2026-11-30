@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+dist/
+
+# SSH keys: never commit these (the repo is public)
+kindle
+kindle.pub
+id_*
+*.pem
+
+# local planning notes, not published
+docs/superpowers/
