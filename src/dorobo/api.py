@@ -137,11 +137,18 @@ class Client:
             return r
         raise AssertionError("unreachable")
 
-    async def search(self, q: str) -> list[Manga]:
-        r = await self._get(f"{API}/manga", {
-            "title": q, "limit": 25, "order[relevance]": "desc",
+    async def search(self, q: str = "", sort: str = "relevance") -> list[Manga]:
+        """Search by title, or browse when `q` is empty. `sort` is a MangaDex order key (see app.SORTS)."""
+        if sort == "relevance" and not q:
+            sort = "followedCount"  # nothing to be relevant to: browse what's popular
+        params = {
+            "limit": 40, f"order[{sort}]": "desc",
             "contentRating[]": ["safe", "suggestive"], "includes[]": ["cover_art"],
-        })
+            "availableTranslatedLanguage[]": ["en"], "hasAvailableChapters": "true",  # only what dorobo can get
+        }
+        if q:
+            params["title"] = q
+        r = await self._get(f"{API}/manga", params)
         out = []
         for m in r.json()["data"]:
             a = m["attributes"]

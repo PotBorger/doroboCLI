@@ -14,7 +14,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
-from textual.widgets import Button, DataTable, Footer, Input, Label, Markdown, ProgressBar, RichLog, Static
+from textual.widgets import Button, DataTable, Footer, Input, Label, Markdown, ProgressBar, RichLog, Select, Static
 
 from . import kindle, pack
 from .api import Chapter, Client, Manga
@@ -226,6 +226,10 @@ class GuideScreen(Screen):
         self.app.switch_screen(self.app.after_welcome())
 
 
+def _size(n: float) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
 def in_ranges(number: str | None, spec: str) -> bool:
     """Is chapter `number` inside a spec like '1-10, 12, 20.5-25'? Raises ValueError on a bad spec."""
     try:
@@ -256,11 +260,17 @@ class Prompt(ModalScreen[str | None]):
         self.dismiss(e.value.strip() or None)
 
 
+SORTS = [("Best match", "relevance"), ("Popular", "followedCount"), ("Latest updates", "latestUploadedChapter"),
+         ("Newest", "createdAt"), ("Top rated", "rating")]
+
+
 class SearchScreen(Screen):
     def compose(self) -> ComposeResult:
-        yield TopBar("Search")
-        yield Input(placeholder="Search MangaDex…", id="q")
-        yield Static("Type a title and press [b]enter[/].  [dim]ctrl+q quits.[/]", id="hint")
+        yield TopBar("Search & browse")
+        with Horizontal(id="searchbar"):
+            yield Input(placeholder="Search MangaDex… (leave empty to browse)", id="q")
+            yield Select(SORTS, value="relevance", allow_blank=False, id="sort")
+        yield Static("Loading popular manga…", id="hint")
         with Horizontal(id="split"):
             yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
             with VerticalScroll(id="detail"):
@@ -275,18 +285,28 @@ class SearchScreen(Screen):
         t = self.query_one(DataTable)
         t.border_title = "RESULTS"
         t.add_columns("Year", "Status", "Title")  # short columns first so long titles can't push them off
+        self.search("", focus=False)  # open on Popular, so there's something to browse right away
 
-    @on(Input.Submitted)
+    @on(Input.Submitted, "#q")
     def _submit(self, e: Input.Submitted):
-        if e.value.strip():
-            self.search(e.value.strip())
+        self.search(e.value.strip())  # empty = browse
+
+    @on(Select.Changed, "#sort")
+    def _sort(self):
+        # never steal focus here: this also fires on mount, possibly while the user is already typing
+        self.search(self.query_one("#q", Input).value.strip(), focus=False)
 
     @work(exclusive=True)
-    async def search(self, q: str):
+    async def search(self, q: str, focus: bool = True):
+        """`focus`: move to the results when done. Only a typed search (enter) asks for that."""
+        sort = self.query_one("#sort", Select).value
+        label = dict((v, k) for k, v in SORTS)[sort]
+        if not q and sort == "relevance":
+            label = "Popular"  # what the API falls back to with nothing to match
         t = self.query_one(DataTable)
         t.loading = True
         try:
-            found = await self.app.client.search(q)
+            found = await self.app.client.search(q, sort)
         except Exception as e:
             self.notify(f"Search failed: {e}", severity="error")
             return
@@ -297,10 +317,15 @@ class SearchScreen(Screen):
         for m in found:
             t.add_row(str(m.year or "—"), Text(m.status, style=STATUS_STYLE.get(m.status, "")),
                       Text(m.title, style="bold"), key=m.id)
-        self.query_one("#hint", Static).update(
-            f"{len(found)} result(s) for [b]{q}[/] — [b]enter[/] opens, [b]esc[/] back to search" if found
-            else f"Nothing found for [b]{q}[/].")
-        if found:
+        hint = self.query_one("#hint", Static)
+        if q:
+            hint.update(f"{len(found)} result(s) for [b]{escape(q)}[/] · {label} — [b]enter[/] opens, "
+                        "[b]esc[/] back to search" if found else f"Nothing found for [b]{escape(q)}[/].")
+        else:
+            hint.update(f"[b]{label}[/] on MangaDex — type a title to search, or change the sort. "
+                        "[b]enter[/] opens a series.")
+        t.border_title = f"RESULTS · {label.upper()}"
+        if found and focus:
             t.focus()
 
     @on(DataTable.RowSelected)
@@ -591,8 +616,12 @@ class Dorobo(App):
     #buttons Button { width: 38; margin-bottom: 1; }
     #guide { margin: 1 2; padding: 0 2; border: heavy $foreground; border-title-color: $primary; }
     #guide Button { margin: 1 0 1 1; }
-    #q { margin: 1 2 0 2; border: heavy $panel-lighten-2; }
+    #searchbar { height: auto; margin: 1 2 0 2; }
+    #q { width: 1fr; border: heavy $panel-lighten-2; }
     #q:focus { border: heavy $primary; }
+    #sort { width: 24; margin-left: 1; }
+    #sort > SelectCurrent { border: heavy $panel-lighten-2; }
+    #sort:focus > SelectCurrent { border: heavy $primary; }
     #hint { margin: 0 3 1 3; color: $text-muted; }
     DataTable { height: 1fr; margin: 0 2; border: heavy $panel-lighten-2;
                 border-title-color: $foreground; border-title-style: bold; }
@@ -661,8 +690,8 @@ class Dorobo(App):
         act.set_progress(0 if todo else 1, pages_total)
         failed = set()
         for i, c in enumerate(todo, 1):
-            act.set_status(f"Downloading [b]{c.label}[/] of {escape(title)} ({i}/{len(todo)})…",
-                           f"↓ {c.label} · {i}/{len(todo)}")
+            act.set_status(f"Downloading [b]{c.label}[/] of {escape(title)} ({i} of {len(todo)})…",
+                           f"↓ {c.label} · {i} of {len(todo)}")
 
             def page(_d: int, _n: int):
                 nonlocal pages_done
@@ -710,9 +739,9 @@ class Dorobo(App):
                 def progress(s: int, _t: int, base=done, label=label, i=i):
                     rate = (base + s) / max(time.monotonic() - started, 0.001) / 1e6
                     act.set_progress(base + s, total)
-                    act.set_status(f"Sending [b]{label}[/] of {escape(title)} ({i}/{len(queue)}) to {host} · "
+                    act.set_status(f"Sending [b]{label}[/] of {escape(title)} (file {i} of {len(queue)}) to {host} · "
                                    f"{(base + s) / 1e6:.1f} / {total / 1e6:.1f} MB · {rate:.1f} MB/s",
-                                   f"⇡ {label} · {i}/{len(queue)} · {(base + s) / total:.0%}")
+                                   f"⇡ {label} · file {i} of {len(queue)} · {(base + s) / total:.0%} of {_size(total)}")
 
                 progress(0, 0)
                 # one transfer per chapter: a dropped connection keeps everything that already landed

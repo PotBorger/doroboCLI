@@ -74,9 +74,11 @@ If no Kindle is saved yet, a **Connect your Kindle** screen comes next. It lists
 
 ![Welcome screen](docs/img/welcome.svg)
 
-Type a title and press **enter**. As you move through the results, the cover panel on the right shows that series' cover, tags and description. Press **enter** again to see its chapters.
+The search screen opens on **Popular** manga, so you can browse right away. Use the sort menu next to the search box to switch to **Latest updates**, **Newest** or **Top rated**. To search instead, type a title and press **enter**. The sort applies to searches too, and **Best match** ranks by how well titles match. Leave the box empty and press **enter** to go back to browsing. Only series with English chapters are listed.
 
-![Search results with the cover panel](docs/img/search.svg)
+As you move through the list, the cover panel on the right shows that series' cover, tags and description. Press **enter** to see its chapters.
+
+![Browsing popular manga with the cover panel](docs/img/search.svg)
 
 <sub>This screenshot uses the colored-block fallback. In terminals with image support, the cover is drawn at full resolution.</sub>
 
@@ -97,7 +99,7 @@ In the chapter list:
 - `▲ kindle` means it's already on the Kindle.
 - `[-]` with `external` means the chapter is only on the publisher's site (for example MangaPlus or Viz). These can't be downloaded and are skipped.
 
-Downloads and sends keep running when you leave the chapter list. While a job runs, the top bar shows it on every screen (for example `⇡ Ch 12 · 13/99 · 41%`). The Activity log is kept for the whole session and comes back when you open any series. One job runs at a time, and while one is running, `ctrl+q` asks you to press it twice so you can't stop a long transfer by accident.
+Downloads and sends keep running when you leave the chapter list. While a job runs, the top bar shows it on every screen. For example, `⇡ Ch 17 · file 14 of 94 · 8% of 1.1 GB` means Ch 17 is being sent, it's the 14th of 94 files in this send, and 8% of the data has gone. The file count can differ from chapter numbers: the folder cover goes first, and chapters already on the Kindle are skipped. The Activity log is kept for the whole session and comes back when you open any series. One job runs at a time, and while one is running, `ctrl+q` asks you to press it twice so you can't stop a long transfer by accident.
 
 ## Where files go
 
