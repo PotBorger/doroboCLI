@@ -101,7 +101,8 @@ class TopBar(Horizontal):
 
     def on_mount(self):
         self.watch(self.app, "kindle_state", self._badge)
-        self.watch(self.app, "job_line", lambda line: self.query_one("#job", Static).update(escape(line)))
+        self.watch(self.app, "job_line", lambda line: self.query_one("#job", Static).update(
+            f"[b $success]{escape(line)}[/]" if line.startswith("✓") else escape(line)))  # finished = green
 
     def on_click(self):
         self.app.action_kindle()  # same as k, for screens where a text box has focus
@@ -227,6 +228,10 @@ class GuideScreen(Screen):
     @on(Button.Pressed, "#start")
     def action_start(self):
         self.app.switch_screen(self.app.after_welcome())
+
+
+def _duration(s: float) -> str:
+    return f"{s:.0f} s" if s < 90 else f"{s / 60:.0f} min" if s < 5400 else f"{s / 3600:.1f} h"
 
 
 def _size(n: float) -> str:
@@ -562,6 +567,7 @@ class Activity:
         self.panels: set[ActivityPanel] = set()
         self.busy = False
         self.paused = False  # a send hit an unreachable Kindle; queue[0] is that job, waiting to resume
+        self.last_done = ""  # top-bar text for the job that just completed, shown once the queue is idle
         self.current: Job | None = None
         self.queue: list[Job] = []  # waiting jobs, run one after another
         self._short = ""
@@ -796,6 +802,18 @@ class Dorobo(App):
                 act.busy = False
                 act._short = ""
             act.queue_changed()
+            if not act.busy and not act.paused and act.last_done:  # everything finished: make it hard to miss
+                self.job_line = act.last_done
+                self.bell()  # most terminals bounce the Dock icon / flash when you're in another window
+                done = act.last_done
+                self.set_timer(15, lambda: self.job_line == done and setattr(self, "job_line", ""))
+            act.last_done = ""
+
+    def _finished(self, short: str, message: str):
+        """A job completed: toast now; the top-bar checkmark and bell come when the whole queue is done."""
+        self.activity.say(short)
+        self.activity.last_done = short
+        self.notify(message, title="Transfer complete", timeout=10)
 
     def resume(self):
         """Restart a paused queue. Re-running a job is safe: chapters already cached or on the Kindle are skipped."""
@@ -838,8 +856,11 @@ class Dorobo(App):
         if failed:
             self.notify(f"{len(failed)} chapter(s) failed to download — see Activity.", severity="error")
         if not host:
-            act.set_status(f"Done. {len(todo) - len(failed)} downloaded, {len(picked) - len(todo)} were cached.")
+            got = len(todo) - len(failed)
+            act.set_status(f"[b $success]✓ Done[/] — {got} chapter(s) of {escape(title)} downloaded, "
+                           f"{len(picked) - len(todo)} were already cached.")
             act.set_progress(1, 1)
+            self._finished(f"✓ {title}: {got} downloaded", f"{got} chapter(s) of {title} downloaded.")
             return False
 
         act.set_status(f"Connecting to Kindle at [b]{escape(host)}[/]…", "⇡ connecting…")
@@ -882,8 +903,17 @@ class Dorobo(App):
                 self._chapter_changed(manga.id, c, f.name)
                 if c:
                     sent.append(c.label)
-            act.set_status(f"Sent {len(sent)} chapter(s) of {escape(title)}; "
-                           f"{len(picked) - n_ch - len(failed)} already on Kindle.")
+            already = len(picked) - n_ch - len(failed)
+            if sent:
+                took = f"{_size(done)} in {_duration(time.monotonic() - started)}"
+                act.set_status(f"[b $success]✓ Done[/] — {len(sent)} chapter(s) of {escape(title)} sent to your "
+                               f"Kindle ({took})" + (f"; {already} were already there." if already else "."))
+                self._finished(f"✓ {title}: {len(sent)} sent", f"{len(sent)} chapter(s) of {title} sent to your "
+                                                               f"Kindle ({took}).")
+            else:
+                act.set_status(f"[b $success]✓ Up to date[/] — all {already} chapter(s) of {escape(title)} "
+                               "were already on your Kindle.")
+                self._finished(f"✓ {title}: up to date", f"Nothing new to send: {title} is already on your Kindle.")
         except kindle.KindleError as e:
             self.kindle_state = "offline"
             if e.retryable:  # asleep / Wi-Fi dropped: keep the job and pick it up again when the Kindle is back
