@@ -89,7 +89,7 @@ As you move through the list, the cover panel on the right shows that series' co
 | `r` | Tick a range, e.g. `1-10, 12, 20.5` |
 | `d` | Download the ticked chapters to the local cache |
 | `s` | Send the ticked chapters to the Kindle (downloads first if needed) |
-| `l` | Pick the chapter language for this series (`p` in the picker also makes it your default) |
+| `l` | Language filter for this series: tick languages in priority order (`p` in the picker saves it as your default) |
 | `k` | Set or change the Kindle's IP address, and re-check it |
 | `q` | Show the job queue; `x` removes a waiting job |
 | `esc` | Go back |
@@ -111,15 +111,26 @@ When a job finishes, a **Transfer complete** notification says what was sent, ho
 
 dorobo uses English by default. Some series have no English chapters on MangaDex, often because they're officially licensed in English, but they do have other languages. One-Punch Man, for example, has Vietnamese, Turkish, Spanish and more.
 
-- **Pick a language for a series:** in its chapter list, press `l`. dorobo counts the chapters in every language that series has (MangaDex's own language list can be out of date) and lists them, largest first. **enter** switches this series to that language, and **p** also makes it your default.
-- **Your default languages** are an ordered list in `~/.config/dorobo/config.toml`. Each series opens in the first language on the list that it actually has. Browse and search show series that have chapters in **any** of them.
+- **Filter by language:** in a series' chapter list, press `l`. dorobo counts the chapters in every language that series has (MangaDex's own language list can be out of date) and lists them, largest first. Tick languages with **space**, and the order you tick them in is their priority. **enter** applies the filter to this series, and **p** also saves it as your default.
+- **Every chapter from the chosen languages:** dorobo fetches all of them and keeps one version per chapter number, from the highest-priority language that has a readable copy. With Vietnamese → Spanish, One-Punch Man shows 182 chapters: 64 Vietnamese, with 118 Spanish ones filling the gaps. A **Lang** column shows where each chapter comes from, and fill-ins are highlighted.
+- **One folder per series, with gap-fillers tagged:** the folder is named after your top-priority language that has chapters. English keeps the plain series name, and other languages add their code, for example `One-Punch Man (vi)`. Chapters from other languages go in the same folder with a tag, so they still sort in reading order:
+
+  ```
+  manga/One-Punch Man (vi)/
+    Ch 001 [es].cbz
+    Ch 002 [es].cbz
+    …
+    Ch 114.cbz
+  ```
+
+  If a chapter in your main language shows up later, it's added as `Ch 113.cbz` next to `Ch 113 [es].cbz`, and nothing is overwritten.
+- **Your default languages** are an ordered list in `~/.config/dorobo/config.toml`. Each series opens with this filter. Browse and search show series that have chapters in **any** of these languages.
 
   ```toml
-  languages = ["vi", "en"]
+  languages = ["vi", "es"]
   ```
 
   Codes are MangaDex's: `en`, `vi`, `es`, `es-la`, `pt-br`, `fr`, `id`, `tr`, `ru`, …
-- **Each language gets its own folder**, so an English and a Vietnamese `Ch 001.cbz` never overwrite each other. English keeps the plain series name, and other languages add the code: `manga/One-Punch Man (vi)/Ch 114.cbz`. The cache uses the same names, and so do the queue and progress labels.
 
 If a series has nothing in your languages, its chapter list says so and points you to `l`.
 

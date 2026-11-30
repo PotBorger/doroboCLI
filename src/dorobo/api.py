@@ -71,6 +71,8 @@ class Chapter:
     group: str
     pages: int
     external: bool
+    lang: str = "en"
+    tag: str = ""  # set by merge_languages when this chapter isn't in the series' main language
 
     @property
     def label(self) -> str:
@@ -78,11 +80,37 @@ class Chapter:
 
     @property
     def filename(self) -> str:
+        """'Ch 001.cbz'; a chapter filled in from another language is 'Ch 113 [en].cbz' (still sorts in order)."""
+        t = f" [{self.tag}]" if self.tag else ""
         if not self.number:
-            return "Oneshot.cbz"
+            return f"Oneshot{t}.cbz"
         whole, dot, frac = self.number.partition(".")
         whole = whole.zfill(3) if whole.isdigit() else safe_name(whole)
-        return f"Ch {whole}{dot}{safe_name(frac) if frac else ''}.cbz"
+        return f"Ch {whole}{dot}{safe_name(frac) if frac else ''}{t}.cbz"
+
+
+def _chapter_key(c: Chapter) -> tuple:
+    try:
+        return (0, float(c.number))
+    except (TypeError, ValueError):
+        return (1, 0.0)  # oneshots / odd numbers last
+
+
+def merge_languages(by_lang: dict[str, list[Chapter]], order: list[str]) -> tuple[list[Chapter], str | None]:
+    """One chapter per number across languages: the first language in `order` with a readable version wins
+    (an external-only version only if no language has a readable one). Returns (chapters, main language),
+    where the main language is the first in `order` that has any chapters; others are tagged."""
+    main = next((code for code in order if by_lang.get(code)), None)
+    best: dict[str | None, Chapter] = {}
+    for code in order:
+        for c in by_lang.get(code, []):
+            cur = best.get(c.number)
+            if cur is None or (cur.external and not c.external):
+                best[c.number] = c
+    out = sorted(best.values(), key=_chapter_key)
+    for c in out:
+        c.tag = "" if c.lang == main else c.lang
+    return out, main
 
 
 COVER_LOCALES = {"ja": 0, "en": 1}  # original art first, then English, then anything
@@ -201,7 +229,7 @@ class Client:
                 group = next((r["attributes"]["name"] for r in c["relationships"]
                               if r["type"] == "scanlation_group" and "attributes" in r), "no group")
                 out.append(Chapter(c["id"], a["chapter"], a["title"] or "", group, a["pages"],
-                                   bool(a["externalUrl"]) or a["pages"] == 0))
+                                   bool(a["externalUrl"]) or a["pages"] == 0, a.get("translatedLanguage") or lang))
             offset += 500
             if offset >= d["total"]:
                 return dedupe(out)

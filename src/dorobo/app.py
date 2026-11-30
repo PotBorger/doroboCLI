@@ -2,6 +2,7 @@
 import asyncio
 import io
 import time
+from collections import Counter
 from dataclasses import dataclass
 
 from PIL import Image as PILImage
@@ -16,11 +17,11 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
 from textual.theme import Theme
 from textual.widgets import (Button, DataTable, Footer, Input, Label, Markdown, OptionList, ProgressBar, RichLog,
-                             Select, Static)
+                             Select, SelectionList, Static)
 from textual.widgets.option_list import Option
 
 from . import kindle, pack
-from .api import Chapter, Client, Manga, folder_name, lang_name
+from .api import Chapter, Client, Manga, folder_name, lang_name, merge_languages
 
 HOST_PROMPT = ("Kindle IP address, or a Host alias from ~/.ssh/config\n"
                "[dim](find the IP in KOReader › Settings › Network › Network info)[/]")
@@ -394,7 +395,8 @@ class ChaptersScreen(Screen):
         self.selected: set[str] = set()
         self.on_kindle: set[str] = set()
         self._last_count: tuple[int, str] | None = None
-        self.lang = kindle.load_languages()[0]  # settled by load(): the first preferred language that has chapters
+        self.langs = kindle.load_languages()  # the language filter, in priority order
+        self.lang = self.langs[0]  # main language (sets the folder); settled by load(): first one with chapters
         self.folder = folder_name(manga.title, self.lang)
 
     def compose(self) -> ComposeResult:
@@ -408,7 +410,7 @@ class ChaptersScreen(Screen):
         self.app.activity.info("Loading chapters…")
         t = self.query_one(DataTable)
         t.border_title = f"CHAPTERS · {self.manga.title}"
-        for label, key in [("", "sel"), ("Chapter", "ch"), ("Title", "title"), ("Group", "group"),
+        for label, key in [("", "sel"), ("Chapter", "ch"), ("Lang", "lang"), ("Title", "title"), ("Group", "group"),
                            ("Pages", "pages"), ("Status", "status")]:
             t.add_column(label, key=key)
         self.load()
@@ -443,41 +445,42 @@ class ChaptersScreen(Screen):
 
     # --- loading -----------------------------------------------------------
     @work(exclusive=True, group="load")
-    async def load(self, lang: str | None = None):
-        """Load chapters in `lang`, or in the first preferred language that has any."""
+    async def load(self, langs: list[str] | None = None):
+        """Load every chapter in the chosen languages (default: your preferred list), one per chapter number."""
         t = self.query_one(DataTable)
         t.loading = True
-        tries = [lang] if lang else kindle.load_languages()
-        chapters, used = [], tries[0]
+        order = langs or kindle.load_languages()
         # no `finally`: when this worker is cancelled because the screen closed, touching `t` raises NoScreen
         try:
-            for code in tries:
-                if chapters := await self.app.client.chapters(self.manga.id, code):
-                    used = code
-                    break
+            by_lang = {code: await self.app.client.chapters(self.manga.id, code) for code in order}
         except Exception as e:
             t.loading = False
             self.app.notify(f"Couldn't load chapters: {e}", severity="error")
             return
         t.loading = False
-        self.lang, self.folder = used, folder_name(self.manga.title, used)
+        chapters, main = merge_languages(by_lang, order)
+        self.langs, self.lang = order, main or order[0]
+        self.folder = folder_name(self.manga.title, self.lang)
         self.order, self.selected, self.on_kindle, self._last_count = chapters, set(), set(), None
-        t.border_title = f"CHAPTERS · {self.manga.title} · {lang_name(used)}"
+        mix = " + ".join(lang_name(x) for x in order if by_lang.get(x)) or lang_name(order[0])
+        t.border_title = f"CHAPTERS · {self.manga.title} · {mix}"
         t.clear()
         if not chapters:
-            names = " or ".join(lang_name(x) for x in tries)
+            names = " or ".join(lang_name(x) for x in order)
             self.app.activity.info(f"[$warning]No {names} chapters for this series on MangaDex.[/] "
                                    "Press [b]l[/] to see which languages it has.")
             return
         for c in self.order:
             dim = "dim" if c.external else ""
-            t.add_row(self._sel(c), Text(c.label, style=dim or "bold"), Text(c.title, style=dim),
+            t.add_row(self._sel(c), Text(c.label, style=dim or "bold"),
+                      Text(c.lang, style="bold yellow" if c.tag else "dim"), Text(c.title, style=dim),
                       Text(c.group, style="dim italic" if c.external else "italic"), str(c.pages or "—"),
                       self._status(c), key=c.id)
-        readable = sum(not c.external for c in self.order)
+        per = Counter(c.lang for c in self.order)
+        mix = " + ".join(f"{per[x]} {lang_name(x)}" for x in order if per[x])
         self.app.activity.info(
-            f"{len(self.order)} {lang_name(self.lang)} chapters, {readable} readable here. Select with [b]space[/], "
-            "[b]a[/] or [b]r[/] · [b]l[/] changes language.")
+            f"{len(self.order)} chapters ({mix}). Select with [b]space[/], [b]a[/] or [b]r[/] · "
+            "[b]l[/] picks languages.")
         t.focus()
         if host := kindle.load_host():
             self.refresh_kindle(host)
@@ -547,10 +550,10 @@ class ChaptersScreen(Screen):
         return picked
 
     def action_language(self):
-        def chosen(code: str | None):
-            if code and code != self.lang:
-                self.load(code)
-        self.app.push_screen(LanguageScreen(self.manga, self.lang), chosen)
+        def chosen(langs: list[str] | None):
+            if langs and langs != self.langs:
+                self.load(langs)
+        self.app.push_screen(LanguageScreen(self.manga, self.langs), chosen)
 
     def action_download(self):
         if picked := self._picked():
@@ -717,27 +720,32 @@ class QueueScreen(ModalScreen):
         self.refresh_list()
 
 
-class LanguageScreen(ModalScreen[str | None]):
-    """l: pick a chapter language for one series. Counts chapters per language (MangaDex's own list can be stale)."""
-    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel"), Binding("p", "prefer", "Use + make default")]
+class LanguageScreen(ModalScreen[list[str] | None]):
+    """l: the language filter for one series. Tick languages in priority order; chapters are merged across them.
+    Counts chapters per language first (MangaDex's own language list can be stale)."""
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel"),
+                Binding("enter", "apply", "Use for this series", priority=True),  # SelectionList would toggle on enter
+                Binding("p", "prefer", "Use + make default")]
 
-    def __init__(self, manga: Manga, current: str):
+    def __init__(self, manga: Manga, current: list[str]):
         super().__init__()
-        self.manga, self.current = manga, current
+        self.manga, self.chosen = manga, list(current)  # chosen = tick order = priority
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label(f"[b $primary]Language[/] · {escape(self.manga.title)}")
+            yield Label(f"[b $primary]Languages[/] · {escape(self.manga.title)}")
             yield Static("Counting chapters per language…", id="lang-status")
-            yield OptionList(id="lang-list")
-            yield Static("[dim]enter: use for this series · p: use and make it your default · esc: cancel[/]")
+            yield SelectionList(id="lang-list")
+            yield Static("", id="lang-order")
+            yield Static("[dim]space: tick (tick order = priority) · enter: use for this series · "
+                         "p: use and make it your default · esc: cancel[/]")
 
     def on_mount(self):
         self.count()
 
     @work(exclusive=True)
     async def count(self):
-        codes = list(dict.fromkeys([self.current, *kindle.load_languages(), *self.manga.langs]))
+        codes = list(dict.fromkeys([*self.chosen, *kindle.load_languages(), *self.manga.langs]))
         status, counts = self.query_one("#lang-status", Static), {}
         for i, code in enumerate(codes, 1):  # one request each; the client's throttle spaces them out
             status.update(f"Counting chapters per language… {i}/{len(codes)}")
@@ -746,25 +754,36 @@ class LanguageScreen(ModalScreen[str | None]):
             except Exception:
                 counts[code] = 0
         found = sorted(((c, n) for c, n in counts.items() if n), key=lambda cn: -cn[1])
-        ol = self.query_one(OptionList)
-        ol.add_options([Option(f"{lang_name(c)} [dim]({c})[/] — {n} chapters" + ("  [b]✓ current[/]" if c == self.current else ""),
-                               id=c) for c, n in found])
+        self.chosen = [c for c in self.chosen if counts.get(c)]  # drop ticks for languages with nothing
+        sl = self.query_one(SelectionList)
+        sl.add_options([(f"{lang_name(c)} [dim]({c})[/] — {n} chapters", c, c in self.chosen) for c, n in found])
         status.update(f"{len(found)} language(s) with chapters on MangaDex." if found
                       else "[$warning]MangaDex has no chapters for this series in any language.[/]")
-        ol.focus()
+        self._show_order()
+        sl.focus()
 
-    @on(OptionList.OptionSelected, "#lang-list")
-    def _picked(self, e: OptionList.OptionSelected):
-        self.dismiss(e.option.id)
+    @on(SelectionList.SelectionToggled, "#lang-list")
+    def _toggled(self, e: SelectionList.SelectionToggled):
+        code = e.selection.value
+        self.chosen = [c for c in self.chosen if c != code] if code in self.chosen else [*self.chosen, code]
+        self._show_order()
+
+    def _show_order(self):
+        self.query_one("#lang-order", Static).update(
+            "Priority: [b]" + " → ".join(lang_name(c) for c in self.chosen) + "[/]  [dim](first has the folder; "
+            f"others fill gaps, tagged like {escape('[en]')})[/]" if self.chosen
+            else "[$warning]Tick at least one language.[/]")
+
+    def action_apply(self):
+        if self.chosen:
+            self.dismiss(self.chosen)
 
     def action_prefer(self):
-        ol = self.query_one(OptionList)
-        if ol.highlighted is None or not ol.option_count:
+        if not self.chosen:
             return
-        code = ol.get_option_at_index(ol.highlighted).id
-        kindle.save_languages([code] + [x for x in kindle.load_languages() if x != code])
-        self.app.notify(f"{lang_name(code)} is now your default language.")
-        self.dismiss(code)
+        kindle.save_languages(self.chosen)
+        self.app.notify("Default languages: " + " → ".join(lang_name(c) for c in self.chosen))
+        self.dismiss(self.chosen)
 
 
 class Dorobo(App):

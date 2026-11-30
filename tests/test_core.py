@@ -7,8 +7,8 @@ import pytest
 from PIL import Image
 
 from dorobo import kindle, pack
-from dorobo.api import (Chapter, Manga, dedupe, first_paragraph, folder_name, lang_name, pick_first_cover, pick_title,
-                        safe_name)
+from dorobo.api import (Chapter, Manga, dedupe, first_paragraph, folder_name, lang_name, merge_languages,
+                        pick_first_cover, pick_title, safe_name)
 from dorobo.app import in_ranges
 
 
@@ -178,6 +178,28 @@ def test_retryable_only_when_waiting_helps(monkeypatch):
     assert err("ssh: connect to host x port 2222: Operation timed out\\n").retryable
     assert not err("root@x: Permission denied (publickey).\\n").retryable  # waiting won't fix a key
     assert not err("Host key verification failed.\\n").retryable
+
+
+def test_merge_languages_fills_gaps_in_order():
+    def chs(lang, *nums, external=()):
+        return [Chapter(f"{lang}{n}", n, "", "g", 0 if n in external else 20, n in external, lang) for n in nums]
+
+    by_lang = {"en": chs("en", "1", "2", "10.5", "114", "5"),
+               "vi": chs("vi", "114", "115", "5", "10", external=("5",)),
+               "es": chs("es", "3", "11", None)}
+    out, main = merge_languages(by_lang, ["vi", "en", "es"])
+    assert main == "vi"  # first chosen language that has chapters
+    assert [(c.number, c.lang) for c in out] == [
+        ("1", "en"), ("2", "en"), ("3", "es"), ("5", "en"),  # vi's Ch 5 is external-only: readable en wins
+        ("10", "vi"), ("10.5", "en"), ("11", "es"), ("114", "vi"), ("115", "vi"), (None, "es")]  # oneshot last
+    files = {c.number: c.filename for c in out}
+    assert files["114"] == "Ch 114.cbz" and files["1"] == "Ch 001 [en].cbz" and files["10.5"] == "Ch 010.5 [en].cbz"
+    assert files[None] == "Oneshot [es].cbz"
+    assert sorted(files.values())[:3] == ["Ch 001 [en].cbz", "Ch 002 [en].cbz", "Ch 003 [es].cbz"]  # reading order
+
+    out, main = merge_languages({"en": [], "vi": chs("vi", "1")}, ["en", "vi"])
+    assert main == "vi" and out[0].filename == "Ch 001.cbz"  # empty first choice: vi becomes the folder's language
+    assert merge_languages({}, ["en"]) == ([], None)
 
 
 def test_language_folders_and_names():
